@@ -16,6 +16,7 @@ use rustc_codegen_ssa::base::wants_wasm_eh;
 use rustc_codegen_ssa::common::TypeKind;
 use rustc_codegen_ssa::traits::*;
 use rustc_codegen_ssa::{CompiledModule, ModuleCodegen, ModuleKind};
+use rustc_data_structures::jobserver::{self, Acquired};
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_data_structures::small_c_str::SmallCStr;
 use rustc_errors::{DiagCtxt, DiagCtxtHandle, Level};
@@ -194,8 +195,10 @@ fn codegen_parallel_partition(
         Ok(module) => module,
         Err(err) => {
             let file_name = name.replace('/', "_").replace('\\', "_");
-            let dump_path =
-                std::env::temp_dir().join(format!("rustc-parallel-cg-{file_name}.bc"));
+            let dump_path = std::env::temp_dir().join(format!(
+                "rustc-parallel-cg-{}-{file_name}.bc",
+                std::process::id()
+            ));
             let _ = std::fs::write(&dump_path, bitcode);
             panic!(
                 "failed to deserialize parallel fat LTO partition `{name}`: {err}; \
@@ -253,6 +256,21 @@ fn can_use_parallel_codegen_fat_lto(sess: &Session, cgcx: &CodegenContext) -> bo
         && !config.emit_thin_lto_summary
 }
 
+struct ParallelPartCleanup {
+    paths: Vec<PathBuf>,
+    keep: bool,
+}
+
+impl Drop for ParallelPartCleanup {
+    fn drop(&mut self) {
+        if !self.keep {
+            for path in &self.paths {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 /// Parallel fat LTO codegen: split the already-optimized monolithic module
 /// into partitions, emit each partition in a private LLVM context in parallel,
 /// then merge the objects with `rust-lld -r`.
@@ -269,12 +287,35 @@ pub(crate) fn parallel_codegen_fat_lto(
     module: &mut ModuleCodegen<ModuleLlvm>,
     parts: usize,
 ) -> Option<CompiledModule> {
+    let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let parts = parts.min(available);
     if parts <= 1 || !can_use_parallel_codegen_fat_lto(sess, cgcx) {
         tracing::warn!(
             "parallel fat LTO codegen requested but unsupported for this configuration; \
              falling back to serial codegen"
         );
         return None;
+    }
+
+    // Acquire tokens for all worker partitions; the main thread runs one
+    // partition using the process' implicit jobserver token.
+    let client = jobserver::client();
+    let mut tokens: Vec<Acquired> = Vec::with_capacity(parts - 1);
+    for _ in 0..parts - 1 {
+        match client.acquire() {
+            Ok(token) => tokens.push(token),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                tokens.clear();
+                tracing::warn!(
+                    "jobserver token acquisition is unsupported; \
+                     falling back to serial fat LTO codegen"
+                );
+                return None;
+            }
+            Err(err) => {
+                panic!("failed to acquire jobserver token for parallel fat LTO codegen: {err}")
+            }
+        }
     }
 
     let module_name = module.name.clone();
@@ -291,11 +332,15 @@ pub(crate) fn parallel_codegen_fat_lto(
             cgcx.output_filenames.temp_path_for_cgu(OutputType::Object, &part_name)
         })
         .collect();
+    let mut cleanup = ParallelPartCleanup { paths: part_paths.clone(), keep: false };
 
     let _timer = prof.generic_activity("LLVM_parallel_cg_emit");
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(bitcode_parts.len());
-        for (index, bitcode) in bitcode_parts.into_iter().enumerate() {
+        let mut iter = bitcode_parts.into_iter().enumerate();
+        let (_, main_bitcode) = iter.next().expect("SplitModule produced no partitions");
+        let main_name = format!("{module_name}.parallel0");
+        let mut handles = Vec::new();
+        for (index, bitcode) in iter {
             let cgcx = cgcx.clone();
             let prof = prof.clone();
             let shared_emitter = shared_emitter.clone();
@@ -314,12 +359,22 @@ pub(crate) fn parallel_codegen_fat_lto(
                 );
             }));
         }
+        codegen_parallel_partition(
+            cgcx,
+            prof,
+            shared_emitter,
+            tm_factory,
+            &main_name,
+            &main_bitcode,
+            &part_paths[0],
+        );
         for handle in handles {
             if let Err(payload) = handle.join() {
                 std::panic::resume_unwind(payload);
             }
         }
     });
+    drop(tokens);
 
     let lld_output = match Command::new(lld)
         .arg("-flavor")
@@ -331,7 +386,10 @@ pub(crate) fn parallel_codegen_fat_lto(
         .output()
     {
         Ok(output) => output,
-        Err(err) => panic!("failed to execute rust-lld for parallel fat LTO codegen: {err}"),
+        Err(err) => {
+            cleanup.keep = true;
+            panic!("failed to execute rust-lld for parallel fat LTO codegen: {err}")
+        }
     };
     if !lld_output.status.success() {
         let sizes = part_paths
@@ -342,6 +400,7 @@ pub(crate) fn parallel_codegen_fat_lto(
             })
             .collect::<Vec<_>>()
             .join(", ");
+        cleanup.keep = true;
         panic!(
             "rust-lld -r failed for parallel fat LTO codegen: {}\nstderr: {}\npart sizes: {sizes}",
             lld_output.status,
@@ -352,6 +411,7 @@ pub(crate) fn parallel_codegen_fat_lto(
     for part_path in &part_paths {
         let _ = std::fs::remove_file(part_path);
     }
+    cleanup.keep = true;
 
     Some(CompiledModule {
         name: module_name,
