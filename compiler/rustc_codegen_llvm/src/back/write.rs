@@ -3,6 +3,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{fs, slice, str};
 
 use libc::{c_char, c_int, c_uint, c_void, size_t};
@@ -106,6 +107,7 @@ fn write_output_file<'ll>(
 }
 
 const PARALLEL_CG_ERROR_BUF: usize = 4096;
+const PARALLEL_CG_TOKEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn c_error_buf_to_string(err: &[c_char]) -> String {
     let message = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
@@ -288,10 +290,24 @@ pub(crate) fn parallel_codegen_fat_lto(
     parts: usize,
 ) -> Option<CompiledModule> {
     let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let requested_parts = parts;
     let parts = parts.min(available);
-    if parts <= 1 || !can_use_parallel_codegen_fat_lto(sess, cgcx) {
+    if parts < requested_parts {
+        tracing::warn!(
+            "RUSTC_PARALLEL_CG={requested_parts} exceeds available parallelism {available}; \
+             clamping to {parts} partitions"
+        );
+    }
+    if !can_use_parallel_codegen_fat_lto(sess, cgcx) {
         tracing::warn!(
             "parallel fat LTO codegen requested but unsupported for this configuration; \
+             falling back to serial codegen"
+        );
+        return None;
+    }
+    if parts <= 1 {
+        tracing::warn!(
+            "parallel fat LTO codegen requested but available parallelism is {available}; \
              falling back to serial codegen"
         );
         return None;
@@ -301,9 +317,22 @@ pub(crate) fn parallel_codegen_fat_lto(
     // partition using the process' implicit jobserver token.
     let client = jobserver::client();
     let mut tokens: Vec<Acquired> = Vec::with_capacity(parts - 1);
-    for _ in 0..parts - 1 {
-        match client.acquire() {
-            Ok(token) => tokens.push(token),
+    let deadline = Instant::now() + PARALLEL_CG_TOKEN_TIMEOUT;
+    while tokens.len() < parts - 1 {
+        match client.try_acquire() {
+            Ok(Some(token)) => tokens.push(token),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    tokens.clear();
+                    tracing::warn!(
+                        "timed out after {:?} waiting for jobserver tokens; \
+                         falling back to serial fat LTO codegen",
+                        PARALLEL_CG_TOKEN_TIMEOUT
+                    );
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
             Err(err) if err.kind() == io::ErrorKind::Unsupported => {
                 tokens.clear();
                 tracing::warn!(
