@@ -189,7 +189,7 @@ fn codegen_parallel_partition(
     let dcx_owner = DiagCtxt::new(Box::new(shared_emitter.clone()));
     let dcx = dcx_owner.handle();
 
-    let llcx = llvm::LLVMContextCreate();
+    let llcx = unsafe { llvm::LLVMContextCreate() };
     unsafe {
         llvm::LLVMContextSetDiscardValueNames(llcx, cgcx.fewer_names.to_llvm_bool());
     }

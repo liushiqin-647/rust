@@ -116,7 +116,7 @@ impl WriteBackendMethods for LlvmCodegenBackend {
             cgcx,
             &sess.prof,
             shared_emitter,
-            tm_factory,
+            tm_factory.clone(),
             exported_symbols_for_lto,
             each_linked_rlib_for_lto,
             modules,
