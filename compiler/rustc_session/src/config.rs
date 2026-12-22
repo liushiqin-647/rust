@@ -1758,7 +1758,7 @@ fn parse_jobs_all(
                 let available = std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(1)
-                    .min(8);
+                    .min(16);
                 NonZero::new(available)
             }
         },
