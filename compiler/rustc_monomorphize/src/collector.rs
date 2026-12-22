@@ -205,12 +205,12 @@
 //! this is not implemented however: a mono item will be produced
 //! regardless of whether it is actually needed or not.
 
-use std::cell::OnceCell;
 use std::ops::ControlFlow;
+use std::hash::{Hash, Hasher};
 
 use rustc_attr_ir::InlineAttr;
 use rustc_attr_ir::lang_items::LangItem;
-use rustc_data_structures::fx::FxIndexMap;
+use rustc_data_structures::fx::{FxHashSet, FxHasher, FxIndexMap};
 use rustc_data_structures::sync::{Lock, par_for_each_in};
 use rustc_data_structures::unord::{UnordMap, UnordSet};
 use rustc_hir as hir;
@@ -245,13 +245,54 @@ pub(crate) enum MonoItemCollectionStrategy {
     Lazy,
 }
 
+const SHARD_COUNT: usize = 64;
+
+struct ShardedSet<'tcx> {
+    shards: Box<[Lock<FxHashSet<MonoItem<'tcx>>>]>,
+}
+
+impl<'tcx> ShardedSet<'tcx> {
+    fn new() -> Self {
+        let shards = (0..SHARD_COUNT).map(|_| Lock::new(FxHashSet::default())).collect();
+        Self { shards }
+    }
+
+    #[inline]
+    fn shard(&self, item: MonoItem<'tcx>) -> &Lock<FxHashSet<MonoItem<'tcx>>> {
+        let mut hasher = FxHasher::default();
+        item.hash(&mut hasher);
+        let index = (hasher.finish() as usize) & (SHARD_COUNT - 1);
+        &self.shards[index]
+    }
+
+    #[inline]
+    fn insert(&self, item: MonoItem<'tcx>) -> bool {
+        self.shard(item).lock().insert(item)
+    }
+
+    #[inline]
+    fn contains(&self, item: MonoItem<'tcx>) -> bool {
+        self.shard(item).lock().contains(&item)
+    }
+
+    // The iteration order is irrelevant here because the result is sorted afterwards.
+    #[allow(rustc::potential_query_instability)]
+    fn into_items(self) -> Vec<MonoItem<'tcx>> {
+        let mut items = Vec::new();
+        for shard in self.shards {
+            items.extend(shard.into_inner());
+        }
+        items
+    }
+}
+
 /// The state that is shared across the concurrent threads that are doing collection.
 struct SharedState<'tcx> {
     /// Items that have been or are currently being recursively collected.
-    visited: Lock<UnordSet<MonoItem<'tcx>>>,
+    visited: ShardedSet<'tcx>,
     /// Items that have been or are currently being recursively treated as "mentioned", i.e., their
     /// consts are evaluated but nothing is added to the collection.
-    mentioned: Lock<UnordSet<MonoItem<'tcx>>>,
+    mentioned: ShardedSet<'tcx>,
     /// Which items are being used where, for better errors.
     usage_map: Lock<UsageMap<'tcx>>,
 }
@@ -358,7 +399,7 @@ fn collect_items_root<'tcx>(
     state: &SharedState<'tcx>,
     recursion_limit: Limit,
 ) {
-    if !state.visited.lock().insert(starting_item.node) {
+    if !state.visited.insert(starting_item.node) {
         // We've been here already, no need to search again.
         return;
     }
@@ -577,17 +618,12 @@ fn collect_items_rec<'tcx>(
     }
 
     {
-        let mut visited = OnceCell::default();
         if mode == CollectionMode::UsedItems {
-            used_items
-                .items
-                .retain(|k, _| visited.get_mut_or_init(|| state.visited.lock()).insert(*k));
+            used_items.items.retain(|k, _| state.visited.insert(*k));
         }
 
-        let mut mentioned = OnceCell::default();
         mentioned_items.items.retain(|k, _| {
-            !visited.get_or_init(|| state.visited.lock()).contains(k)
-                && mentioned.get_mut_or_init(|| state.mentioned.lock()).insert(*k)
+            !state.visited.contains(*k) && state.mentioned.insert(*k)
         });
     }
     if mode == CollectionMode::MentionedItems {
@@ -1926,8 +1962,8 @@ pub(crate) fn collect_crate_mono_items<'tcx>(
     debug!("building mono item graph, beginning at roots");
 
     let state = SharedState {
-        visited: Lock::new(UnordSet::default()),
-        mentioned: Lock::new(UnordSet::default()),
+        visited: ShardedSet::new(),
+        mentioned: ShardedSet::new(),
         usage_map: Lock::new(UsageMap::new()),
     };
     let recursion_limit = tcx.recursion_limit();
@@ -1941,7 +1977,8 @@ pub(crate) fn collect_crate_mono_items<'tcx>(
     // The set of MonoItems was created in an inherently indeterministic order because
     // of parallelism. We sort it here to ensure that the output is deterministic.
     let mono_items = tcx.with_stable_hashing_context(move |mut hcx| {
-        state.visited.into_inner().into_sorted(&mut hcx, true)
+        let items: UnordSet<_> = state.visited.into_items().into_iter().collect();
+        items.into_sorted(&mut hcx, true)
     });
 
     if tcx
