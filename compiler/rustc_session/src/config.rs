@@ -1754,7 +1754,13 @@ fn parse_jobs_all(
                 check_upper_limit(frontend, opt_name);
                 frontend
             }
-            None => None, // default to 1 thread irrespectively of `jobs` for now
+            None => {
+                let available = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(8);
+                NonZero::new(available)
+            }
         },
     };
     let backend = match matches.opt_str("jobs-backend") {
