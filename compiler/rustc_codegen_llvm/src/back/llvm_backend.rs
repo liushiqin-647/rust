@@ -19,8 +19,8 @@ use rustc_errors::{DiagCtxt, DiagCtxtHandle};
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::{WorkProduct, WorkProductMap};
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::{OptLevel, OutputFilenames, PrintKind, PrintRequest};
-use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session};
+use rustc_session::config::{OptLevel, OutputFilenames, PrintKind, PrintRequest, host_tuple};
+use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session, filesearch};
 use rustc_span::{Symbol, sym};
 use rustc_target::spec::{RelocModel, TlsModel};
 
@@ -47,6 +47,17 @@ impl Drop for TimeTraceProfiler {
     fn drop(&mut self) {
         unsafe { llvm::LLVMRustTimeTraceProfilerFinishThread() }
     }
+}
+
+fn find_rust_lld(sess: &Session) -> Option<PathBuf> {
+    for root in sess.opts.sysroot.all_paths() {
+        let path = filesearch::make_target_bin_path(root, host_tuple())
+            .join(format!("rust-lld{}", std::env::consts::EXE_SUFFIX));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 impl ExtraBackendMethods for LlvmCodegenBackend {
@@ -114,6 +125,32 @@ impl WriteBackendMethods for LlvmCodegenBackend {
         let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
         let dcx = dcx.handle();
         back::lto::run_pass_manager(cgcx, &sess.prof, dcx, &mut module, false);
+
+        let parallel_parts = std::env::var("RUSTC_PARALLEL_CG")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&parts| parts > 1);
+        if let Some(parts) = parallel_parts {
+            if let Some(lld) = find_rust_lld(sess) {
+                if let Some(compiled) = back::write::parallel_codegen_fat_lto(
+                    &lld,
+                    sess,
+                    cgcx,
+                    &sess.prof,
+                    shared_emitter,
+                    tm_factory,
+                    &mut module,
+                    parts,
+                ) {
+                    return compiled;
+                }
+            } else {
+                tracing::warn!(
+                    "parallel fat LTO codegen requested but rust-lld was not found in the sysroot; \
+                     falling back to serial codegen"
+                );
+            }
+        }
 
         back::write::codegen(cgcx, &sess.prof, shared_emitter, module, &cgcx.module_config)
     }

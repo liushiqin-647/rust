@@ -877,6 +877,10 @@ unsafe extern "C" {
     pub(crate) type Buffer;
 }
 
+unsafe extern "C" {
+    pub(crate) type SplitModuleResult;
+}
+
 pub(crate) type SelfProfileBeforePassCallback =
     unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
 pub(crate) type SelfProfileAfterPassCallback = unsafe extern "C" fn(*mut c_void);
@@ -889,6 +893,7 @@ unsafe extern "C" {
     // Create and destroy contexts.
     pub(crate) fn LLVMContextCreate() -> &'static mut Context;
     pub(crate) fn LLVMContextDispose(C: &'static mut Context);
+    pub(crate) fn LLVMDisposeModule(M: *mut Module);
     pub(crate) fn LLVMContextSetDiscardValueNames(C: &Context, Discard: Bool);
     pub(crate) fn LLVMGetMDKindIDInContext(
         C: &Context,
@@ -2546,6 +2551,29 @@ unsafe extern "C" {
     pub(crate) fn LLVMRustModuleInstructionStats(M: &Module) -> u64;
 
     pub(crate) fn LLVMRustModuleSerialize(M: &Module, is_thin: bool) -> &'static mut Buffer;
+    pub(crate) fn LLVMRustSplitModule(
+        M: &Module,
+        N: c_uint,
+        Out: *mut *mut SplitModuleResult,
+        Err: *mut c_char,
+        ErrLen: size_t,
+    ) -> c_int;
+    pub(crate) fn LLVMRustSplitModuleCount(R: *const SplitModuleResult) -> size_t;
+    pub(crate) fn LLVMRustSplitModuleData(
+        R: *const SplitModuleResult,
+        Index: size_t,
+        Len: *mut size_t,
+    ) -> *const u8;
+    pub(crate) fn LLVMRustSplitModuleFree(R: *mut SplitModuleResult);
+    pub(crate) fn LLVMRustParseBitcodeSlice(
+        Context: *mut Context,
+        Data: *const c_char,
+        Len: size_t,
+        Name: *const c_char,
+        Out: *mut *mut Module,
+        Err: *mut c_char,
+        ErrLen: size_t,
+    ) -> c_int;
     pub(crate) fn LLVMRustCreateThinLTOData(
         Modules: *const ThinLTOModule,
         NumModules: size_t,

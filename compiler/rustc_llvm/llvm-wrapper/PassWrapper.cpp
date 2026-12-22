@@ -55,6 +55,10 @@
 #include "llvm/Transforms/Utils/CanonicalizeAliases.h"
 #include "llvm/Transforms/Utils/FunctionImportUtils.h"
 #include "llvm/Transforms/Utils/NameAnonGlobals.h"
+#include "llvm/Transforms/Utils/SplitModule.h"
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
@@ -1585,6 +1589,95 @@ extern "C" LLVMRustBuffer *LLVMRustModuleSerialize(LLVMModuleRef M,
     }
   }
   return Ret.release();
+}
+
+struct LLVMRustSplitModuleResult {
+  std::vector<std::string> Parts;
+};
+
+static void LLVMRustWriteErrorMessage(char *Err, size_t ErrLen,
+                                      const std::string &Msg) {
+  if (!Err || ErrLen == 0)
+    return;
+  size_t N = std::min(ErrLen - 1, Msg.size());
+  std::memcpy(Err, Msg.data(), N);
+  Err[N] = '\0';
+}
+
+extern "C" int LLVMRustSplitModule(LLVMModuleRef M, unsigned N,
+                                   LLVMRustSplitModuleResult **Out,
+                                   char *Err, size_t ErrLen) {
+  if (!Out) {
+    LLVMRustWriteErrorMessage(Err, ErrLen, "null output pointer");
+    return 1;
+  }
+  *Out = nullptr;
+  if (N == 0) {
+    LLVMRustWriteErrorMessage(Err, ErrLen, "partition count must be non-zero");
+    return 1;
+  }
+
+  auto Ret = std::make_unique<LLVMRustSplitModuleResult>();
+  SplitModule(*unwrap(M), N,
+              [&](std::unique_ptr<Module> MPart) {
+                std::string BC;
+                raw_string_ostream OS(BC);
+                WriteBitcodeToFile(*MPart, OS);
+                OS.flush();
+                Ret->Parts.push_back(std::move(BC));
+              },
+              /*PreserveLocals=*/false);
+  if (Ret->Parts.empty()) {
+    LLVMRustWriteErrorMessage(Err, ErrLen, "SplitModule produced no partitions");
+    return 1;
+  }
+  *Out = Ret.release();
+  return 0;
+}
+
+extern "C" size_t
+LLVMRustSplitModuleCount(const LLVMRustSplitModuleResult *R) {
+  return R->Parts.size();
+}
+
+extern "C" const uint8_t *
+LLVMRustSplitModuleData(const LLVMRustSplitModuleResult *R, size_t Index,
+                        size_t *Len) {
+  if (!Len || !R || Index >= R->Parts.size()) {
+    if (Len)
+      *Len = 0;
+    return nullptr;
+  }
+  const std::string &Part = R->Parts[Index];
+  *Len = Part.size();
+  return reinterpret_cast<const uint8_t *>(Part.data());
+}
+
+extern "C" void
+LLVMRustSplitModuleFree(LLVMRustSplitModuleResult *R) {
+  delete R;
+}
+
+extern "C" int LLVMRustParseBitcodeSlice(LLVMContextRef Context,
+                                         const char *Data, size_t Len,
+                                         const char *Name,
+                                         LLVMModuleRef *Out, char *Err,
+                                         size_t ErrLen) {
+  if (!Out) {
+    LLVMRustWriteErrorMessage(Err, ErrLen, "null output pointer");
+    return 1;
+  }
+  *Out = nullptr;
+  auto Buffer = MemoryBufferRef(StringRef(Data, Len), Name);
+  unwrap(Context)->enableDebugTypeODRUniquing();
+  Expected<std::unique_ptr<Module>> ModuleOrErr =
+      parseBitcodeFile(Buffer, *unwrap(Context));
+  if (!ModuleOrErr) {
+    LLVMRustWriteErrorMessage(Err, ErrLen, toString(ModuleOrErr.takeError()));
+    return 1;
+  }
+  *Out = wrap(std::move(*ModuleOrErr).release());
+  return 0;
 }
 
 // This is what we used to parse upstream bitcode for actual ThinLTO

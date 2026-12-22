@@ -1,10 +1,11 @@
 use std::ffi::{CStr, CString};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::{fs, slice, str};
 
-use libc::{c_char, c_int, c_void, size_t};
+use libc::{c_char, c_int, c_uint, c_void, size_t};
 use rustc_codegen_ssa::back::link::ensure_removed;
 use rustc_codegen_ssa::back::versioned_llvm_target;
 use rustc_codegen_ssa::back::write::{
@@ -23,7 +24,9 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
 use rustc_session::config::{self, Lto, OutputType, Passes, SplitDwarfKind, SwitchWithOptPath};
 use rustc_span::{BytePos, InnerSpan, Pos, RemapPathScopeComponents, SpanData, SyntaxContext};
-use rustc_target::spec::{CodeModel, FloatAbi, RelocModel, SanitizerSet, SplitDebuginfo, TlsModel};
+use rustc_target::spec::{
+    BinaryFormat, CodeModel, FloatAbi, RelocModel, SanitizerSet, SplitDebuginfo, TlsModel,
+};
 use tracing::{debug, trace};
 
 use crate::back::lto::{Buffer, ModuleBuffer};
@@ -40,7 +43,7 @@ use crate::diagnostics::{
     UnsupportedCompression, WithLlvmError, WriteBytecode,
 };
 use crate::llvm::diagnostic::OptimizationDiagnosticKind::*;
-use crate::llvm::{self, DiagnosticInfo};
+use crate::llvm::{self, DiagnosticInfo, ToLlvmBool};
 use crate::type_::llvm_type_ptr;
 use crate::{LlvmCodegenBackend, ModuleLlvm, attributes, base, common, llvm_util};
 
@@ -99,6 +102,267 @@ fn write_output_file<'ll>(
     }
 
     result.into_result().unwrap_or_else(|()| llvm_err(dcx, LlvmError::WriteOutput { path: output }))
+}
+
+const PARALLEL_CG_ERROR_BUF: usize = 4096;
+
+fn c_error_buf_to_string(err: &[c_char]) -> String {
+    let message = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
+    if message.is_empty() { "unknown error".to_string() } else { message }
+}
+
+fn split_module_to_bitcode(module: &llvm::Module, parts: usize) -> Result<Vec<Vec<u8>>, String> {
+    let mut result: *mut llvm::SplitModuleResult = std::ptr::null_mut();
+    let mut err = [0 as c_char; PARALLEL_CG_ERROR_BUF];
+    let rc = unsafe {
+        llvm::LLVMRustSplitModule(
+            module,
+            parts as c_uint,
+            &mut result,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return Err(c_error_buf_to_string(&err));
+    }
+    unsafe {
+        let count = llvm::LLVMRustSplitModuleCount(result);
+        let mut buffers = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut len = 0usize;
+            let ptr = llvm::LLVMRustSplitModuleData(result, index, &mut len);
+            if ptr.is_null() {
+                llvm::LLVMRustSplitModuleFree(result);
+                return Err(format!("split module returned a null slice at index {index}"));
+            }
+            buffers.push(slice::from_raw_parts(ptr, len).to_vec());
+        }
+        llvm::LLVMRustSplitModuleFree(result);
+        Ok(buffers)
+    }
+}
+
+fn parse_bitcode_slice(
+    cx: *mut llvm::Context,
+    name: &str,
+    bitcode: &[u8],
+) -> Result<*mut llvm::Module, String> {
+    let cname = CString::new(name).expect("module name must not contain NUL bytes");
+    let mut module: *mut llvm::Module = std::ptr::null_mut();
+    let mut err = [0 as c_char; PARALLEL_CG_ERROR_BUF];
+    let rc = unsafe {
+        llvm::LLVMRustParseBitcodeSlice(
+            cx,
+            bitcode.as_ptr() as *const c_char,
+            bitcode.len(),
+            cname.as_ptr(),
+            &mut module,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if rc != 0 || module.is_null() {
+        Err(c_error_buf_to_string(&err))
+    } else {
+        Ok(module)
+    }
+}
+
+/// Emit a single object file from a serialized LLVM module partition.
+///
+/// Each partition uses a private LLVM context and target machine. The module
+/// is explicitly disposed before its context, matching LLVM's ownership rules.
+fn codegen_parallel_partition(
+    cgcx: &CodegenContext,
+    prof: &SelfProfilerRef,
+    shared_emitter: &SharedEmitter,
+    tm_factory: TargetMachineFactoryFn<LlvmCodegenBackend>,
+    name: &str,
+    bitcode: &[u8],
+    output: &Path,
+) {
+    let _timer = prof.generic_activity_with_arg("LLVM_parallel_cg_emit_obj", name);
+    let dcx_owner = DiagCtxt::new(Box::new(shared_emitter.clone()));
+    let dcx = dcx_owner.handle();
+
+    let llcx = llvm::LLVMContextCreate();
+    unsafe {
+        llvm::LLVMContextSetDiscardValueNames(llcx, cgcx.fewer_names.to_llvm_bool());
+    }
+    let module = match parse_bitcode_slice(llcx as *mut llvm::Context, name, bitcode) {
+        Ok(module) => module,
+        Err(err) => {
+            let file_name = name.replace('/', "_").replace('\\', "_");
+            let dump_path =
+                std::env::temp_dir().join(format!("rustc-parallel-cg-{file_name}.bc"));
+            let _ = std::fs::write(&dump_path, bitcode);
+            panic!(
+                "failed to deserialize parallel fat LTO partition `{name}`: {err}; \
+                 bitcode dumped to {}",
+                dump_path.display()
+            );
+        }
+    };
+
+    let tm = tm_factory(dcx, TargetMachineFactoryConfig::new(cgcx, name));
+    {
+        let llmod = unsafe { &*module };
+        let _handlers = DiagnosticHandlers::new_with_name(
+            cgcx,
+            shared_emitter,
+            llcx,
+            name,
+            CodegenDiagnosticsStage::Codegen,
+        );
+        write_output_file(
+            dcx,
+            tm.raw(),
+            cgcx.module_config.no_builtins,
+            llmod,
+            output,
+            None,
+            llvm::FileType::ObjectFile,
+            prof,
+            cgcx.module_config.verify_llvm_ir,
+        );
+    }
+    drop(tm);
+    unsafe {
+        llvm::LLVMDisposeModule(module);
+        llvm::LLVMContextDispose(llcx);
+    }
+}
+
+fn can_use_parallel_codegen_fat_lto(sess: &Session, cgcx: &CodegenContext) -> bool {
+    let config = &cgcx.module_config;
+    sess.target.binary_format == BinaryFormat::Elf
+        && !cgcx.is_pe_coff
+        && !cgcx.target_is_like_darwin
+        && !cgcx.target_is_like_aix
+        && !cgcx.target_is_like_gpu
+        && !cgcx.msvc_imps_needed
+        && !cgcx.use_linker_plugin_lto
+        && !cgcx.save_temps
+        && cgcx.split_debuginfo == SplitDebuginfo::Off
+        && matches!(config.emit_obj, EmitObj::ObjectCode(BitcodeSection::None))
+        && !config.emit_bc
+        && !config.emit_ir
+        && !config.emit_asm
+        && !config.emit_pre_lto_bc
+        && !config.emit_thin_lto_summary
+}
+
+/// Parallel fat LTO codegen: split the already-optimized monolithic module
+/// into partitions, emit each partition in a private LLVM context in parallel,
+/// then merge the objects with `rust-lld -r`.
+///
+/// Returns `None` before touching the module if the configuration is not
+/// eligible, letting the caller fall back to the original serial path.
+pub(crate) fn parallel_codegen_fat_lto(
+    lld: &Path,
+    sess: &Session,
+    cgcx: &CodegenContext,
+    prof: &SelfProfilerRef,
+    shared_emitter: &SharedEmitter,
+    tm_factory: TargetMachineFactoryFn<LlvmCodegenBackend>,
+    module: &mut ModuleCodegen<ModuleLlvm>,
+    parts: usize,
+) -> Option<CompiledModule> {
+    if parts <= 1 || !can_use_parallel_codegen_fat_lto(sess, cgcx) {
+        tracing::warn!(
+            "parallel fat LTO codegen requested but unsupported for this configuration; \
+             falling back to serial codegen"
+        );
+        return None;
+    }
+
+    let module_name = module.name.clone();
+    let module_kind = module.kind;
+    let bitcode_parts = match split_module_to_bitcode(module.module_llvm.llmod(), parts) {
+        Ok(bits) => bits,
+        Err(err) => panic!("failed to split LLVM module for parallel fat LTO codegen: {err}"),
+    };
+
+    let merged_object = cgcx.output_filenames.temp_path_for_cgu(OutputType::Object, &module_name);
+    let part_paths: Vec<PathBuf> = (0..bitcode_parts.len())
+        .map(|index| {
+            let part_name = format!("{module_name}.parallel{index}");
+            cgcx.output_filenames.temp_path_for_cgu(OutputType::Object, &part_name)
+        })
+        .collect();
+
+    let _timer = prof.generic_activity("LLVM_parallel_cg_emit");
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(bitcode_parts.len());
+        for (index, bitcode) in bitcode_parts.into_iter().enumerate() {
+            let cgcx = cgcx.clone();
+            let prof = prof.clone();
+            let shared_emitter = shared_emitter.clone();
+            let tm_factory = tm_factory.clone();
+            let name = format!("{module_name}.parallel{index}");
+            let output = part_paths[index].clone();
+            handles.push(scope.spawn(move || {
+                codegen_parallel_partition(
+                    &cgcx,
+                    &prof,
+                    &shared_emitter,
+                    tm_factory,
+                    &name,
+                    &bitcode,
+                    &output,
+                );
+            }));
+        }
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    });
+
+    let lld_output = match Command::new(lld)
+        .arg("-flavor")
+        .arg("gnu")
+        .arg("-r")
+        .args(&part_paths)
+        .arg("-o")
+        .arg(&merged_object)
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => panic!("failed to execute rust-lld for parallel fat LTO codegen: {err}"),
+    };
+    if !lld_output.status.success() {
+        let sizes = part_paths
+            .iter()
+            .map(|path| {
+                let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+                format!("{}={size}", path.display())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        panic!(
+            "rust-lld -r failed for parallel fat LTO codegen: {}\nstderr: {}\npart sizes: {sizes}",
+            lld_output.status,
+            String::from_utf8_lossy(&lld_output.stderr),
+        );
+    }
+
+    for part_path in &part_paths {
+        let _ = std::fs::remove_file(part_path);
+    }
+
+    Some(CompiledModule {
+        name: module_name,
+        kind: module_kind,
+        object: Some(merged_object),
+        global_asm_object: None,
+        dwarf_object: None,
+        bytecode: None,
+        assembly: None,
+        llvm_ir: None,
+    })
 }
 
 pub(crate) fn create_informational_target_machine(sess: &Session) -> OwnedTargetMachine {
@@ -337,6 +601,16 @@ impl<'a> DiagnosticHandlers<'a> {
         module: &ModuleCodegen<ModuleLlvm>,
         stage: CodegenDiagnosticsStage,
     ) -> Self {
+        Self::new_with_name(cgcx, shared_emitter, llcx, &module.name, stage)
+    }
+
+    pub(crate) fn new_with_name(
+        cgcx: &'a CodegenContext,
+        shared_emitter: &'a SharedEmitter,
+        llcx: &'a llvm::Context,
+        module_name: &str,
+        stage: CodegenDiagnosticsStage,
+    ) -> Self {
         let remark_passes_all: bool;
         let remark_passes: Vec<CString>;
         match &cgcx.remark {
@@ -362,7 +636,7 @@ impl<'a> DiagnosticHandlers<'a> {
                     CodegenDiagnosticsStage::Opt => "opt",
                     CodegenDiagnosticsStage::LTO => "lto",
                 };
-                dir.join(format!("{}.{stage_suffix}.opt.yaml", module.name))
+                dir.join(format!("{}.{stage_suffix}.opt.yaml", module_name))
             })
             .and_then(|dir| dir.to_str().and_then(|p| CString::new(p).ok()));
 
