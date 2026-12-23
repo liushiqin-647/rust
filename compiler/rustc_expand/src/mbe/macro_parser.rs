@@ -71,8 +71,9 @@
 //! ```
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fmt::Display;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Deref, DerefMut};
 use std::rc::Rc;
 
 pub(crate) use NamedMatch::*;
@@ -438,6 +439,46 @@ pub(crate) struct TtParser {
 
     /// Whether an ambiguity error has occurred.
     found_ambiguity: bool,
+}
+
+thread_local! {
+    static TT_PARSER_POOL: RefCell<Vec<TtParser>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct TtParserGuard(Option<TtParser>);
+
+impl TtParserGuard {
+    pub(crate) fn new() -> Self {
+        let parser = TT_PARSER_POOL
+            .with(|pool| pool.borrow_mut().pop())
+            .unwrap_or_else(TtParser::new);
+        Self(Some(parser))
+    }
+}
+
+impl Deref for TtParserGuard {
+    type Target = TtParser;
+
+    fn deref(&self) -> &TtParser {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for TtParserGuard {
+    fn deref_mut(&mut self) -> &mut TtParser {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for TtParserGuard {
+    fn drop(&mut self) {
+        if let Some(mut parser) = self.0.take() {
+            parser.cur_mps.clear();
+            parser.next_mps.clear();
+            parser.found_ambiguity = false;
+            TT_PARSER_POOL.with(|pool| pool.borrow_mut().push(parser));
+        }
+    }
 }
 
 impl TtParser {
