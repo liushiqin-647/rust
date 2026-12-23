@@ -14,7 +14,7 @@ use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
 use rustc_data_structures::memmap::{Mmap, MmapMut};
 use rustc_data_structures::owned_slice::slice_owned;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
-use rustc_data_structures::sync::{par_for_each_in, par_join};
+use rustc_data_structures::sync::{par_join, par_map};
 use rustc_data_structures::temp_dir::MaybeTempDir;
 use rustc_data_structures::thousands::usize_with_underscores;
 use rustc_hir as hir;
@@ -78,6 +78,7 @@ pub(super) struct EncodeContext<'a, 'tcx> {
     hygiene_ctxt: Rc<RefCell<HygieneEncodeContext>>,
     // Used for both `Symbol`s and `ByteSymbol`s.
     symbol_index_table: FxHashMap<u32, usize>,
+    mir_jobs: Option<Vec<(LocalDefId, bool, bool)>>,
 }
 
 /// If the current crate is a proc-macro, returns early with `LazyArray::default()`.
@@ -1865,11 +1866,21 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
         }
 
         let tcx = self.tcx;
-        let reachable_set = tcx.reachable_set(());
 
-        let keys_and_jobs = tcx.mir_keys(()).iter().filter_map(|&def_id| {
-            let (encode_const, encode_opt) = should_encode_mir(tcx, reachable_set, def_id);
-            if encode_const || encode_opt { Some((def_id, encode_const, encode_opt)) } else { None }
+        let keys_and_jobs = self.mir_jobs.take().unwrap_or_else(|| {
+            let reachable_set = tcx.reachable_set(());
+            tcx.mir_keys(())
+                .iter()
+                .filter_map(|&def_id| {
+                    let (encode_const, encode_opt) =
+                        should_encode_mir(tcx, reachable_set, def_id);
+                    if encode_const || encode_opt {
+                        Some((def_id, encode_const, encode_opt))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
         });
         for (def_id, encode_const, encode_opt) in keys_and_jobs {
             debug_assert!(encode_const || encode_opt);
@@ -2376,29 +2387,34 @@ impl<'a, 'tcx> EncodeContext<'a, 'tcx> {
 
 /// Used to prefetch queries which will be needed later by metadata encoding.
 /// Only a subset of the queries are actually prefetched to keep this code smaller.
-fn prefetch_mir(tcx: TyCtxt<'_>) {
+fn prefetch_mir(tcx: TyCtxt<'_>) -> Vec<(LocalDefId, bool, bool)> {
     if !tcx.sess.opts.output_types.should_codegen() {
         // We won't emit MIR, so don't prefetch it.
-        return;
+        return Vec::new();
     }
 
     let reachable_set = tcx.reachable_set(());
-    par_for_each_in(tcx.mir_keys(()), |&&def_id| {
+    let jobs: Vec<Option<(LocalDefId, bool, bool)>> = par_map(tcx.mir_keys(()), |&def_id| {
         if tcx.is_trivial_const(def_id) {
-            return;
+            return None;
         }
         let (encode_const, encode_opt) = should_encode_mir(tcx, reachable_set, def_id);
-
-        if encode_const {
-            tcx.ensure_done().mir_for_ctfe(def_id);
+        if encode_const || encode_opt {
+            if encode_const {
+                tcx.ensure_done().mir_for_ctfe(def_id);
+            }
+            if encode_opt {
+                tcx.ensure_done().optimized_mir(def_id);
+            }
+            if encode_opt || encode_const {
+                tcx.ensure_done().promoted_mir(def_id);
+            }
+            Some((def_id, encode_const, encode_opt))
+        } else {
+            None
         }
-        if encode_opt {
-            tcx.ensure_done().optimized_mir(def_id);
-        }
-        if encode_opt || encode_const {
-            tcx.ensure_done().promoted_mir(def_id);
-        }
-    })
+    });
+    jobs.into_iter().flatten().collect()
 }
 
 // NOTE(eddyb) The following comment was preserved for posterity, even
@@ -2549,7 +2565,7 @@ pub fn encode_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>) {
         if let Some(ref_path) = ref_path {
             let _prof_timer = tcx.prof.verbose_generic_activity("generate_crate_metadata_stub");
 
-            with_encode_metadata_header(tcx, ref_path, |ecx| {
+            with_encode_metadata_header(tcx, ref_path, None, |ecx| {
                 let header: LazyValue<CrateHeader> = ecx.lazy(CrateHeader {
                     name: tcx.crate_name(LOCAL_CRATE),
                     triple: tcx.sess.opts.target_triple.clone(),
@@ -2563,18 +2579,21 @@ pub fn encode_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>) {
         return;
     };
 
-    if tcx.sess.opts.jobs.frontend.is_some() {
+    let mir_jobs = if tcx.sess.opts.jobs.frontend.is_some() {
         // Prefetch some queries used by metadata encoding.
         // This is not necessary for correctness, but is only done for performance reasons.
         // It can be removed if it turns out to cause trouble or be detrimental to performance.
-        par_join(
+        let (jobs, ()) = par_join(
             || prefetch_mir(tcx),
             || {
                 let _ = tcx.exported_non_generic_symbols(LOCAL_CRATE);
                 let _ = tcx.exported_generic_symbols(LOCAL_CRATE);
             },
         );
-    }
+        Some(jobs)
+    } else {
+        None
+    };
 
     // Perform metadata encoding inside a task, so the dep-graph can check if any encoded
     // information changes, and maybe reuse the work product.
@@ -2582,7 +2601,7 @@ pub fn encode_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>) {
         dep_node,
         tcx,
         || {
-            with_encode_metadata_header(tcx, path, |ecx| {
+            with_encode_metadata_header(tcx, path, mir_jobs, |ecx| {
                 // Encode all the entries and extra information in the crate,
                 // culminating in the `CrateRoot` which points to all of it.
                 let (root, unhashed) = ecx.encode_crate_root();
@@ -2606,7 +2625,7 @@ pub fn encode_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>) {
     if let Some(ref_path) = ref_path {
         let _prof_timer = tcx.prof.verbose_generic_activity("generate_crate_metadata_stub");
 
-        with_encode_metadata_header(tcx, ref_path, |ecx| {
+        with_encode_metadata_header(tcx, ref_path, None, |ecx| {
             let header: LazyValue<CrateHeader> = ecx.lazy(CrateHeader {
                 name: tcx.crate_name(LOCAL_CRATE),
                 triple: tcx.sess.opts.target_triple.clone(),
@@ -2621,6 +2640,7 @@ pub fn encode_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>) {
 fn with_encode_metadata_header(
     tcx: TyCtxt<'_>,
     path: &Path,
+    mir_jobs: Option<Vec<(LocalDefId, bool, bool)>>,
     f: impl FnOnce(&mut EncodeContext<'_, '_>) -> (usize, usize),
 ) {
     // By default the crate hash (SVH) is computed from the bytes of the encoded metadata,
@@ -2691,6 +2711,7 @@ fn with_encode_metadata_header(
         is_proc_macro: tcx.crate_types().contains(&CrateType::ProcMacro),
         hygiene_ctxt: Default::default(),
         symbol_index_table: Default::default(),
+        mir_jobs,
     };
 
     // Encode the rustc version string in a predictable location.
