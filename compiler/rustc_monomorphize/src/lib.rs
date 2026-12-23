@@ -1,7 +1,6 @@
 // tidy-alphabetical-start
 #![feature(file_buffered)]
 #![feature(impl_trait_in_assoc_type)]
-#![feature(once_cell_get_mut)]
 // tidy-alphabetical-end
 
 use rustc_attr_ir::lang_items::LangItem;
