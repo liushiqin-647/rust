@@ -2394,9 +2394,24 @@ fn prefetch_mir(tcx: TyCtxt<'_>) {
         }
         if encode_opt {
             tcx.ensure_done().optimized_mir(def_id);
+            tcx.ensure_done().cross_crate_inlinable(def_id);
+            tcx.ensure_done().closure_saved_names_of_captured_variables(def_id);
         }
         if encode_opt || encode_const {
             tcx.ensure_done().promoted_mir(def_id);
+        }
+        if encode_const && should_encode_const(tcx.def_kind(def_id)) {
+            tcx.ensure_done().mir_const_qualif(def_id);
+        }
+        if tcx.is_coroutine(def_id.to_def_id()) {
+            let _ = tcx.mir_coroutine_witnesses(def_id);
+        }
+        if matches!(tcx.def_kind(def_id), DefKind::AssocFn | DefKind::Fn)
+            && tcx.sess.opts.output_types.should_codegen()
+            && tcx.sess.opts.optimize != OptLevel::No
+            && tcx.sess.opts.incremental.is_none()
+        {
+            tcx.ensure_done().deduced_param_attrs(def_id.to_def_id());
         }
     })
 }
