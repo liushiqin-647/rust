@@ -184,13 +184,13 @@ pub fn run_compiler(at_args: &[String], callbacks: &mut (dyn Callbacks + Send)) 
     let at_args = at_args.get(1..).unwrap_or_default();
 
     let args = args::arg_expand_all(&default_early_dcx, at_args);
-
+    // 解析命令行并做早期检查（稳定性、--help、--version 等）
     let (matches, help_only) = match handle_options(&default_early_dcx, &args) {
         HandledOptions::None => return,
         HandledOptions::Normal(matches) => (matches, false),
         HandledOptions::HelpOnly(matches) => (matches, true),
     };
-
+    // 把解析好的参数转换成编译器会话配置 Options
     let sopts = config::build_session_options(&mut default_early_dcx, &matches);
     // fully initialize ice path static once unstable options are available as context
     let ice_file = ice_path_with_config(Some(&sopts.unstable_opts)).clone();
@@ -1246,6 +1246,7 @@ pub fn handle_options(early_dcx: &EarlyDiagCtxt, args: &[String]) -> HandledOpti
     //   we're good to go.
     // * Otherwise, if we're an unstable option then we generate an error
     //   (unstable option being used on stable)
+    // 稳定性检查
     nightly_options::check_nightly_options(early_dcx, &matches, &config::rustc_optgroups());
 
     // Handle the special case of -Wall.

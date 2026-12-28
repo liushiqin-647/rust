@@ -1762,13 +1762,13 @@ fn parse_jobs_all(
             let opt_name = "--jobs-backend";
             let backend =
                 parse_jobs_one(early_dcx, opt_name, &jobs_backend, unstable, &mut available);
-            check_upper_limit(backend, opt_name);
+            check_upper_limit(backend, opt_name); // 不能大于 --jobs
             backend
         }
-        None => match jobs {
+        None => match jobs { // 没传 --jobs-backend 时跟随 --jobs
             Some(n) => n,
             // Use all available parallelism as the default.
-            None => parse_jobs_one(early_dcx, "", "0", unstable, &mut available),
+            None => parse_jobs_one(early_dcx, "", "0", unstable, &mut available), // --jobs没传，默认所有可用线程
         },
     };
     let linker = match matches.opt_str("jobs-linker") {
@@ -3173,17 +3173,21 @@ pub mod nightly_options {
         matches: &getopts::Matches,
         flags: &[RustcOptGroup],
     ) {
+        // 检查命令行里 有没有传`-Z unstable-options`
         let has_z_unstable_option = matches.opt_strs("Z").iter().any(|x| *x == "unstable-options");
+        // 检查 当前编译器是不是 nightly 版本
         let really_allows_unstable_options = match_is_nightly_build(matches);
         let mut nightly_options_on_stable = 0;
 
+        // 遍历所有选项
         for opt in flags.iter() {
-            if opt.stability == OptionStability::Stable {
+            if opt.stability == OptionStability::Stable { // 稳定选项放行
                 continue;
             }
-            if !matches.opt_present(opt.name) {
+            if !matches.opt_present(opt.name) { // 未传改选项放行
                 continue;
             }
+            // 非 -Z ，且未传`-Z unstable-options`，则报错
             if opt.name != "Z" && !has_z_unstable_option {
                 early_dcx.early_fatal(format!(
                     "the `-Z unstable-options` flag must also be passed to enable \
@@ -3191,6 +3195,7 @@ pub mod nightly_options {
                     opt.name
                 ));
             }
+            // 编译器是 nightly 版本，放行
             if really_allows_unstable_options {
                 continue;
             }
