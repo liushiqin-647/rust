@@ -14,6 +14,9 @@
 #include "llvm/CodeGen/CommandFlags.h"
 #include "llvm/IR/AssemblyAnnotationWriter.h"
 #include "llvm/IR/AutoUpgrade.h"
+#include "llvm/IR/GlobalAlias.h"
+#include "llvm/IR/GlobalIFunc.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
@@ -55,6 +58,10 @@
 #include "llvm/Transforms/Utils/CanonicalizeAliases.h"
 #include "llvm/Transforms/Utils/FunctionImportUtils.h"
 #include "llvm/Transforms/Utils/NameAnonGlobals.h"
+#include "llvm/Transforms/Utils/SplitModule.h"
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
@@ -1585,6 +1592,125 @@ extern "C" LLVMRustBuffer *LLVMRustModuleSerialize(LLVMModuleRef M,
     }
   }
   return Ret.release();
+}
+
+struct LLVMRustSplitModuleResult {
+  std::vector<std::string> Parts;
+};
+
+static void LLVMRustWriteErrorMessage(char *Err, size_t ErrLen,
+                                      const std::string &Msg) {
+  if (!Err || ErrLen == 0)
+    return;
+  size_t N = std::min(ErrLen - 1, Msg.size());
+  std::memcpy(Err, Msg.data(), N);
+  Err[N] = '\0';
+}
+
+static void LLVMRustExternalizeLocal(GlobalValue &GV) {
+  if (GV.hasLocalLinkage()) {
+    GV.setLinkage(GlobalValue::ExternalLinkage);
+    GV.setVisibility(GlobalValue::HiddenVisibility);
+  }
+  if (!GV.hasName())
+    GV.setName("__llvmsplit_unnamed");
+}
+
+extern "C" int LLVMRustSplitModule(LLVMModuleRef M, unsigned N,
+                                   LLVMRustSplitModuleResult **Out, char *Err,
+                                   size_t ErrLen) {
+  if (!Out) {
+    LLVMRustWriteErrorMessage(Err, ErrLen, "null output pointer");
+    return 1;
+  }
+  *Out = nullptr;
+  if (N == 0) {
+    LLVMRustWriteErrorMessage(Err, ErrLen, "partition count must be non-zero");
+    return 1;
+  }
+  if (!unwrap(M)->getModuleInlineAsm().empty()) {
+    // Module inline asm is copied into every partition by the splitter, which
+    // would duplicate its definitions and directives.
+    LLVMRustWriteErrorMessage(Err, ErrLen,
+                              "module contains module-level inline asm");
+    return 1;
+  }
+
+  // Declarations of external thread-local globals in other partitions lose the
+  // thread-local property, so such modules cannot be split safely.
+  for (const GlobalVariable &GV : unwrap(M)->globals()) {
+    if (GV.isThreadLocal() && !GV.hasLocalLinkage()) {
+      LLVMRustWriteErrorMessage(
+          Err, ErrLen, "module contains external thread-local globals");
+      return 1;
+    }
+  }
+
+  // Externalize local values everywhere except internal thread-local globals.
+  // This matches SplitModule's PreserveLocals=false partitioning (uniform
+  // name-hash distribution) while keeping thread-local globals local so that
+  // SplitModule keeps them in the same partition as their users.
+  for (Function &F : unwrap(M)->functions())
+    LLVMRustExternalizeLocal(F);
+  for (GlobalVariable &GV : unwrap(M)->globals()) {
+    if (!(GV.isThreadLocal() && GV.hasLocalLinkage()))
+      LLVMRustExternalizeLocal(GV);
+  }
+  for (GlobalAlias &GA : unwrap(M)->aliases())
+    LLVMRustExternalizeLocal(GA);
+  for (GlobalIFunc &GIF : unwrap(M)->ifuncs())
+    LLVMRustExternalizeLocal(GIF);
+
+  auto Ret = std::make_unique<LLVMRustSplitModuleResult>();
+  SplitModule(
+      *unwrap(M), N,
+      [&](std::unique_ptr<Module> MPart) {
+        // Externalize the remaining locals (thread-local globals) so
+        // references from other partitions, including debug info
+        // references, still resolve.
+        for (Function &F : *MPart)
+          LLVMRustExternalizeLocal(F);
+        for (GlobalVariable &GV : MPart->globals())
+          LLVMRustExternalizeLocal(GV);
+        for (GlobalAlias &GA : MPart->aliases())
+          LLVMRustExternalizeLocal(GA);
+        for (GlobalIFunc &GIF : MPart->ifuncs())
+          LLVMRustExternalizeLocal(GIF);
+        std::string BC;
+        raw_string_ostream OS(BC);
+        WriteBitcodeToFile(*MPart, OS);
+        OS.flush();
+        Ret->Parts.push_back(std::move(BC));
+      },
+      /*PreserveLocals=*/true);
+  if (Ret->Parts.empty()) {
+    LLVMRustWriteErrorMessage(Err, ErrLen,
+                              "SplitModule produced no partitions");
+    return 1;
+  }
+  *Out = Ret.release();
+  return 0;
+}
+
+extern "C" size_t LLVMRustSplitModuleCount(const LLVMRustSplitModuleResult *R) {
+  return R->Parts.size();
+}
+
+extern "C" const uint8_t *
+LLVMRustSplitModuleData(const LLVMRustSplitModuleResult *R, size_t Index,
+                        size_t *Len) {
+  if (!Len || !R || Index >= R->Parts.size()) {
+    if (Len)
+      *Len = 0;
+    return nullptr;
+  }
+  const std::string &Part = R->Parts[Index];
+  *Len = Part.size();
+  return reinterpret_cast<const uint8_t *>(Part.data());
+}
+
+extern "C" void LLVMRustSplitModuleFree(LLVMRustSplitModuleResult *R) {
+  delete R;
 }
 
 // This is what we used to parse upstream bitcode for actual ThinLTO

@@ -3396,6 +3396,7 @@ pub(crate) mod dep_tracking {
         bool,
         usize,
         NonZero<usize>,
+        NonZero<u32>,
         u64,
         Hash64,
         String,

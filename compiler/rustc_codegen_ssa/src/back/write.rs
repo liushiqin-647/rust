@@ -966,7 +966,7 @@ fn do_fat_lto<B: WriteBackendMethods>(
     exported_symbols_for_lto: &[String],
     each_linked_rlib_for_lto: &[PathBuf],
     needs_fat_lto: Vec<FatLtoInput<B>>,
-) -> CompiledModule {
+) -> Vec<CompiledModule> {
     let _timer = sess.prof.verbose_generic_activity("LLVM_fatlto");
 
     let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
@@ -1001,6 +1001,49 @@ fn do_thin_lto<B: WriteBackendMethods>(
 
     check_lto_allowed(&cgcx, dcx);
 
+    let work_items = generate_thin_lto_work::<B>(
+        cgcx,
+        prof,
+        dcx,
+        exported_symbols_for_lto,
+        each_linked_rlib_for_lto,
+        needs_thin_lto,
+    );
+
+    execute_lto_work::<B, _>(
+        cgcx,
+        prof,
+        shared_emitter,
+        work_items,
+        ThinLtoWorkItem::short_description,
+        move |cgcx, prof, shared_emitter, work| match work {
+            ThinLtoWorkItem::CopyPostLtoArtifacts(m) => {
+                execute_copy_from_cache_work_item(cgcx, prof, shared_emitter, m)
+            }
+            ThinLtoWorkItem::ThinLto(m) => {
+                let _timer = prof.generic_activity_with_arg("codegen_module_perform_lto", m.name());
+                B::optimize_and_codegen_thin(cgcx, prof, &shared_emitter, Arc::clone(&tm_factory), m)
+            }
+        },
+    )
+}
+
+pub fn execute_lto_work<B: WriteBackendMethods, W: Send + 'static>(
+    cgcx: &CodegenContext,
+    prof: &SelfProfilerRef,
+    shared_emitter: SharedEmitter,
+    mut work_items: Vec<(W, u64)>,
+    describe_work: fn(&W) -> String,
+    execute_work: impl Fn(&CodegenContext, &SelfProfilerRef, SharedEmitter, W) -> CompiledModule
+        + Clone
+        + Send
+        + 'static,
+) -> Vec<CompiledModule> {
+    if work_items.is_empty() {
+        return Vec::new();
+    }
+
+    let max_workers = cgcx.parallel.map_or(1, |limit| limit.get()).min(work_items.len());
     let (coordinator_send, coordinator_receive) = channel();
 
     // First up, convert our jobserver into a helper thread so we can use normal
@@ -1015,40 +1058,20 @@ fn do_thin_lto<B: WriteBackendMethods>(
         let coordinator_send2 = coordinator_send.clone();
         jobserver::client()
             .into_helper_thread(move |token| {
-                drop(coordinator_send2.send(ThinLtoMessage::Token(token)));
+                drop(coordinator_send2.send(LtoMessage::Token(token)));
             })
             .expect("failed to spawn helper thread")
     });
 
-    let mut work_items = vec![];
-
-    // We have LTO work to do. Perform the serial work here of
-    // figuring out what we're going to LTO and then push a
-    // bunch of work items onto our queue to do LTO. This all
-    // happens on the coordinator thread but it's very quick so
-    // we don't worry about tokens.
-    for (i, (work, cost)) in generate_thin_lto_work::<B>(
-        cgcx,
-        prof,
-        dcx,
-        &exported_symbols_for_lto,
-        &each_linked_rlib_for_lto,
-        needs_thin_lto,
-    )
-    .into_iter()
-    .enumerate()
-    {
-        let insertion_index =
-            work_items.binary_search_by_key(&cost, |&(_, cost)| cost).unwrap_or_else(|e| e);
-        work_items.insert(insertion_index, (work, cost));
-        if let Some(helper) = &jobserver_helper
-            && i < cgcx.parallel.unwrap().get()
-        {
+    work_items.sort_by_key(|(_, cost)| *cost);
+    if let Some(helper) = &jobserver_helper {
+        for _ in 1..max_workers {
             helper.request_token();
         }
     }
 
     let mut codegen_aborted = None;
+    let mut worker_panicked = false;
 
     // These are the Jobserver Tokens we currently hold. Does not include
     // the implicit Token the compiler process owns no matter what.
@@ -1057,14 +1080,14 @@ fn do_thin_lto<B: WriteBackendMethods>(
     // Amount of tokens that are used (including the implicit token).
     let mut used_token_count = 0;
 
-    let mut compiled_modules = vec![];
+    let mut results = vec![];
 
     // Run the message loop while there's still anything that needs message
     // processing. Note that as soon as codegen is aborted we simply want to
     // wait for all existing work to finish, so many of the conditions here
     // only apply if codegen hasn't been aborted as they represent pending
     // work to be done.
-    loop {
+    'coordinator: loop {
         if codegen_aborted.is_none() {
             if used_token_count == 0 && work_items.is_empty() {
                 // All codegen work is done.
@@ -1074,16 +1097,22 @@ fn do_thin_lto<B: WriteBackendMethods>(
             // Spin up what work we can, only doing this while we've got available
             // parallelism slots and work left to spawn.
             while used_token_count < tokens.len() + 1
+                && used_token_count < max_workers
                 && let Some((item, _)) = work_items.pop()
             {
-                spawn_thin_lto_work(
-                    &cgcx,
+                if let Err(err) = spawn_lto_work::<B, _>(
+                    cgcx,
                     prof,
                     shared_emitter.clone(),
-                    Arc::clone(&tm_factory),
                     coordinator_send.clone(),
                     item,
-                );
+                    describe_work,
+                    execute_work.clone(),
+                ) {
+                    shared_emitter.fatal(&format!("failed to spawn work thread: {err}"));
+                    codegen_aborted = Some(FatalError);
+                    continue 'coordinator;
+                }
                 used_token_count += 1;
             }
         } else {
@@ -1101,7 +1130,7 @@ fn do_thin_lto<B: WriteBackendMethods>(
             // Save the token locally and the next turn of the loop will use
             // this to spawn a new unit of work, or it may get dropped
             // immediately if we have no more work to spawn.
-            ThinLtoMessage::Token(token) => match token {
+            LtoMessage::Token(token) => match token {
                 Ok(token) => {
                     tokens.push(token);
                 }
@@ -1112,7 +1141,7 @@ fn do_thin_lto<B: WriteBackendMethods>(
                 }
             },
 
-            ThinLtoMessage::WorkItem { result } => {
+            LtoMessage::WorkItem { result } => {
                 // If a thread exits successfully then we drop a token associated
                 // with that worker and update our `used_token_count` count.
                 // We may later re-acquire a token to continue running more work.
@@ -1121,26 +1150,29 @@ fn do_thin_lto<B: WriteBackendMethods>(
                 used_token_count -= 1;
 
                 match result {
-                    Ok(compiled_module) => compiled_modules.push(compiled_module),
+                    Ok(result) => results.push(result),
                     Err(Some(WorkerFatalError)) => {
                         // Like `CodegenAborted`, wait for remaining work to finish.
                         codegen_aborted = Some(FatalError);
                     }
                     Err(None) => {
-                        // If the thread failed that means it panicked, so
-                        // we abort immediately.
-                        bug!("worker thread panicked");
+                        worker_panicked = true;
+                        codegen_aborted = Some(FatalError);
                     }
                 }
             }
         }
     }
 
+    if worker_panicked {
+        bug!("worker thread panicked");
+    }
+
     if let Some(codegen_aborted) = codegen_aborted {
         codegen_aborted.raise();
     }
 
-    compiled_modules
+    results
 }
 
 /// Messages sent to the coordinator.
@@ -1172,7 +1204,7 @@ pub(crate) enum Message<B: WriteBackendMethods> {
 }
 
 /// Messages sent to the coordinator.
-pub(crate) enum ThinLtoMessage {
+enum LtoMessage {
     /// A jobserver token has become available. Sent from the jobserver helper
     /// thread.
     Token(io::Result<Acquired>),
@@ -1904,46 +1936,43 @@ fn spawn_work<'a, B: WriteBackendMethods>(
     std::thread::Builder::new().name(name).spawn(f).expect("failed to spawn work thread");
 }
 
-fn spawn_thin_lto_work<B: WriteBackendMethods>(
+fn spawn_lto_work<B: WriteBackendMethods, W: Send + 'static>(
     cgcx: &CodegenContext,
     prof: &SelfProfilerRef,
     shared_emitter: SharedEmitter,
-    tm_factory: TargetMachineFactoryFn<B>,
-    coordinator_send: Sender<ThinLtoMessage>,
-    work: ThinLtoWorkItem<B>,
-) {
+    coordinator_send: Sender<LtoMessage>,
+    work: W,
+    describe_work: fn(&W) -> String,
+    execute_work: impl FnOnce(&CodegenContext, &SelfProfilerRef, SharedEmitter, W) -> CompiledModule
+        + Send
+        + 'static,
+) -> io::Result<()> {
     let cgcx = cgcx.clone();
     let prof = prof.clone();
 
-    let name = work.short_description();
+    let name = describe_work(&work);
     let f = move || {
-        let _profiler = if cgcx.time_trace { B::thread_profiler() } else { Box::new(()) };
-
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| match work {
-            ThinLtoWorkItem::CopyPostLtoArtifacts(m) => {
-                execute_copy_from_cache_work_item(&cgcx, &prof, shared_emitter, m)
-            }
-            ThinLtoWorkItem::ThinLto(m) => {
-                let _timer = prof.generic_activity_with_arg("codegen_module_perform_lto", m.name());
-                B::optimize_and_codegen_thin(&cgcx, &prof, &shared_emitter, tm_factory, m)
-            }
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            // Profiling must finish before the coordinator can finalize LLVM's trace.
+            let _profiler = if cgcx.time_trace { B::thread_profiler() } else { Box::new(()) };
+            execute_work(&cgcx, &prof, shared_emitter, work)
         }));
 
         let msg = match result {
-            Ok(result) => ThinLtoMessage::WorkItem { result: Ok(result) },
+            Ok(result) => LtoMessage::WorkItem { result: Ok(result) },
 
             // We ignore any `FatalError` coming out of `execute_work_item`, as a
             // diagnostic was already sent off to the main thread - just surface
             // that there was an error in this worker.
             Err(err) if err.is::<FatalErrorMarker>() => {
-                ThinLtoMessage::WorkItem { result: Err(Some(WorkerFatalError)) }
+                LtoMessage::WorkItem { result: Err(Some(WorkerFatalError)) }
             }
 
-            Err(_) => ThinLtoMessage::WorkItem { result: Err(None) },
+            Err(_) => LtoMessage::WorkItem { result: Err(None) },
         };
         drop(coordinator_send.send(msg));
     };
-    std::thread::Builder::new().name(name).spawn(f).expect("failed to spawn work thread");
+    std::thread::Builder::new().name(name).spawn(f).map(|_| ())
 }
 
 enum SharedEmitterMessage {
@@ -2160,7 +2189,7 @@ impl<B: WriteBackendMethods> OngoingCodegen<B> {
                 let tm_factory = self.backend.target_machine_factory(sess, cgcx.opt_level);
 
                 CompiledModules {
-                    modules: vec![do_fat_lto(
+                    modules: do_fat_lto(
                         sess,
                         &cgcx,
                         shared_emitter,
@@ -2168,7 +2197,7 @@ impl<B: WriteBackendMethods> OngoingCodegen<B> {
                         &crate_info.exported_symbols_for_lto,
                         &crate_info.each_linked_rlib_file_for_lto,
                         needs_fat_lto,
-                    )],
+                    ),
                     allocator_module: None,
                 }
             }

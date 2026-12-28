@@ -9,7 +9,7 @@ use rustc_codegen_ssa::back::link::ensure_removed;
 use rustc_codegen_ssa::back::versioned_llvm_target;
 use rustc_codegen_ssa::back::write::{
     BitcodeSection, CodegenContext, EmitObj, InlineAsmError, ModuleConfig, SharedEmitter,
-    TargetMachineFactoryConfig, TargetMachineFactoryFn,
+    TargetMachineFactoryConfig, TargetMachineFactoryFn, execute_lto_work,
 };
 use rustc_codegen_ssa::base::wants_wasm_eh;
 use rustc_codegen_ssa::common::TypeKind;
@@ -23,7 +23,9 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
 use rustc_session::config::{self, Lto, OutputType, Passes, SplitDwarfKind, SwitchWithOptPath};
 use rustc_span::{BytePos, InnerSpan, Pos, RemapPathScopeComponents, SpanData, SyntaxContext};
-use rustc_target::spec::{CodeModel, FloatAbi, RelocModel, SanitizerSet, SplitDebuginfo, TlsModel};
+use rustc_target::spec::{
+    BinaryFormat, CodeModel, FloatAbi, RelocModel, SanitizerSet, SplitDebuginfo, TlsModel,
+};
 use tracing::{debug, trace};
 
 use crate::back::lto::{Buffer, ModuleBuffer};
@@ -99,6 +101,166 @@ fn write_output_file<'ll>(
     }
 
     result.into_result().unwrap_or_else(|()| llvm_err(dcx, LlvmError::WriteOutput { path: output }))
+}
+
+const PARALLEL_CG_ERROR_BUF: usize = 4096;
+const MAX_FAT_LTO_PARTITIONS: usize = 256;
+
+struct FatLtoPartition {
+    name: String,
+    bitcode: Vec<u8>,
+}
+
+fn c_error_buf_to_string(err: &[c_char]) -> String {
+    let message = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
+    if message.is_empty() { "unknown error".to_string() } else { message }
+}
+
+fn split_module_to_bitcode(module: &llvm::Module, parts: usize) -> Result<Vec<Vec<u8>>, String> {
+    let mut result: *mut llvm::SplitModuleResult = std::ptr::null_mut();
+    let mut err = [0 as c_char; PARALLEL_CG_ERROR_BUF];
+    let rc = unsafe {
+        llvm::LLVMRustSplitModule(
+            module,
+            parts.try_into().expect("too many fat LTO partitions"),
+            &mut result,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return Err(c_error_buf_to_string(&err));
+    }
+    unsafe {
+        let count = llvm::LLVMRustSplitModuleCount(result);
+        let mut buffers = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut len = 0usize;
+            let ptr = llvm::LLVMRustSplitModuleData(result, index, &mut len);
+            if ptr.is_null() {
+                llvm::LLVMRustSplitModuleFree(result);
+                return Err(format!("split module returned a null slice at index {index}"));
+            }
+            buffers.push(slice::from_raw_parts(ptr, len).to_vec());
+        }
+        llvm::LLVMRustSplitModuleFree(result);
+        Ok(buffers)
+    }
+}
+
+fn can_split_fat_lto(sess: &Session, cgcx: &CodegenContext) -> bool {
+    let config = &cgcx.module_config;
+    sess.target.binary_format == BinaryFormat::Elf
+        && !cgcx.is_pe_coff
+        && !cgcx.target_is_like_darwin
+        && !cgcx.target_is_like_aix
+        && !cgcx.target_is_like_gpu
+        && !cgcx.msvc_imps_needed
+        && !cgcx.use_linker_plugin_lto
+        && !cgcx.save_temps
+        && cgcx.split_debuginfo == SplitDebuginfo::Off
+        && matches!(config.emit_obj, EmitObj::ObjectCode(BitcodeSection::None))
+        // Fat LTO keeps explicit codegen outputs in a single module.
+        && !sess.opts.output_types.contains_key(&OutputType::Object)
+        && !config.emit_bc
+        && !config.emit_ir
+        && !config.emit_asm
+        && !config.emit_pre_lto_bc
+        && !config.emit_thin_lto_summary
+        && !config.sanitizer.contains(SanitizerSet::CFI)
+}
+
+pub(crate) fn codegen_fat_lto(
+    sess: &Session,
+    cgcx: &CodegenContext,
+    prof: &SelfProfilerRef,
+    shared_emitter: &SharedEmitter,
+    tm_factory: TargetMachineFactoryFn<LlvmCodegenBackend>,
+    module: ModuleCodegen<ModuleLlvm>,
+) -> Vec<CompiledModule> {
+    let requested_parts = sess.opts.unstable_opts.fat_lto_partitions.get() as usize;
+    let requested_parts = if requested_parts > MAX_FAT_LTO_PARTITIONS {
+        tracing::warn!(
+            "-Zfat-lto-partitions={requested_parts} exceeds the maximum of \
+             {MAX_FAT_LTO_PARTITIONS}; clamping to {MAX_FAT_LTO_PARTITIONS}"
+        );
+        MAX_FAT_LTO_PARTITIONS
+    } else {
+        requested_parts
+    };
+    // Partitioning must not depend on thread limits or jobserver availability.
+    let parts = if requested_parts > 1 && can_split_fat_lto(sess, cgcx) {
+        base::iter_functions(module.module_llvm.llmod())
+            .filter(|function| {
+                !llvm::is_declaration(function)
+                    && llvm::get_linkage(function) != llvm::Linkage::AvailableExternallyLinkage
+            })
+            .take(requested_parts)
+            .count()
+    } else {
+        1
+    };
+    if parts <= 1 {
+        return vec![codegen(cgcx, prof, shared_emitter, module, &cgcx.module_config)];
+    }
+
+    let module_name = module.name.clone();
+    let module_kind = module.kind;
+    let bitcode_parts = {
+        let _timer = prof.generic_activity("LLVM_fat_lto_split_module");
+        split_module_to_bitcode(module.module_llvm.llmod(), parts)
+    };
+    let bitcode_parts = match bitcode_parts {
+        Ok(bits) if bits.len() > 1 => bits,
+        result => {
+            let reason = match result {
+                Ok(bits) => format!("SplitModule produced {} part(s)", bits.len()),
+                Err(err) => err,
+            };
+            tracing::warn!(
+                "failed to split LLVM module for parallel fat LTO codegen: {reason}; \
+                 falling back to serial codegen"
+            );
+            return vec![codegen(cgcx, prof, shared_emitter, module, &cgcx.module_config)];
+        }
+    };
+    drop(module);
+
+    let work_items = bitcode_parts
+        .into_iter()
+        .enumerate()
+        .map(|(index, bitcode)| {
+            let cost = bitcode.len() as u64;
+            (FatLtoPartition { name: format!("{module_name}.parallel{index}"), bitcode }, cost)
+        })
+        .collect();
+
+    let _timer = prof.generic_activity("LLVM_parallel_cg_emit");
+    execute_lto_work::<LlvmCodegenBackend, _>(
+        cgcx,
+        prof,
+        shared_emitter.clone(),
+        work_items,
+        |partition| format!("lto {}", partition.name),
+        move |cgcx, prof, shared_emitter, partition| {
+            let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
+            let module_llvm = ModuleLlvm::parse(
+                cgcx,
+                Arc::clone(&tm_factory),
+                &SmallCStr::new(&partition.name),
+                &partition.bitcode,
+                dcx.handle(),
+            );
+            drop(partition.bitcode);
+            let module = ModuleCodegen {
+                name: partition.name,
+                module_llvm,
+                kind: module_kind,
+                thin_lto_buffer: None,
+            };
+            codegen(cgcx, prof, &shared_emitter, module, &cgcx.module_config)
+        },
+    )
 }
 
 pub(crate) fn create_informational_target_machine(sess: &Session) -> OwnedTargetMachine {

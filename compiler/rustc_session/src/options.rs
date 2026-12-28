@@ -2510,6 +2510,8 @@ options! {
         "rely on user specified linker commands to find clangrt"),
     extra_const_ub_checks: bool = (false, parse_bool, [TRACKED],
         "turns on more checks to detect const UB, which can be slow (default: no)"),
+    fat_lto_partitions: NonZero<u32> = (NonZero::new(1).unwrap(), parse_number, [TRACKED],
+        "maximum number of codegen partitions for fat LTO (positive integer, clamped to 256; default: 1)"),
     #[rustc_lint_opt_deny_field_access("use `Session::fewer_names` instead of this field")]
     fewer_names: Option<bool> = (None, parse_opt_bool, [TRACKED],
         "reduce memory use by retaining fewer names within compilation artifacts (LLVM-IR) \

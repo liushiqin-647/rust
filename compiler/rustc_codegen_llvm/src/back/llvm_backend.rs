@@ -100,12 +100,12 @@ impl WriteBackendMethods for LlvmCodegenBackend {
         exported_symbols_for_lto: &[String],
         each_linked_rlib_for_lto: &[PathBuf],
         modules: Vec<FatLtoInput<Self>>,
-    ) -> CompiledModule {
+    ) -> Vec<CompiledModule> {
         let mut module = back::lto::run_fat(
             cgcx,
             &sess.prof,
             shared_emitter,
-            tm_factory,
+            tm_factory.clone(),
             exported_symbols_for_lto,
             each_linked_rlib_for_lto,
             modules,
@@ -115,7 +115,7 @@ impl WriteBackendMethods for LlvmCodegenBackend {
         let dcx = dcx.handle();
         back::lto::run_pass_manager(cgcx, &sess.prof, dcx, &mut module, false);
 
-        back::write::codegen(cgcx, &sess.prof, shared_emitter, module, &cgcx.module_config)
+        back::write::codegen_fat_lto(sess, cgcx, &sess.prof, shared_emitter, tm_factory, module)
     }
     fn run_thin_lto(
         cgcx: &CodegenContext,
