@@ -978,6 +978,7 @@ impl Session {
     /// Calculates the flavor of LTO to use for this compilation.
     pub fn lto(&self) -> config::Lto {
         // If our target has codegen requirements ignore the command line
+        // 目标平台强制要求 LTO
         if self.target.requires_lto {
             return config::Lto::Fat;
         }
@@ -985,20 +986,21 @@ impl Session {
         // If the user specified something, return that. If they only said `-C
         // lto` and we've for whatever reason forced off ThinLTO via the CLI,
         // then ensure we can't use a ThinLTO.
+        // 显式指定 -C lto 的处理
         match self.opts.cg.lto {
-            config::LtoCli::Unspecified => {
+            config::LtoCli::Unspecified => { // 没传 -C lto 参数
                 // The compiler was invoked without the `-Clto` flag. Fall
                 // through to the default handling
             }
-            config::LtoCli::No => {
+            config::LtoCli::No => { // -C lto=no
                 // The user explicitly opted out of any kind of LTO
                 return config::Lto::No;
             }
-            config::LtoCli::Yes | config::LtoCli::Fat | config::LtoCli::NoParam => {
+            config::LtoCli::Yes | config::LtoCli::Fat | config::LtoCli::NoParam => { // -C lto=yes, -C lto=fat, -C lto（不带值）
                 // All of these mean fat LTO
                 return config::Lto::Fat;
             }
-            config::LtoCli::Thin => {
+            config::LtoCli::Thin => { // -C lto=thin
                 // The user explicitly asked for ThinLTO
                 if !self.thin_lto_supported {
                     // Backend doesn't support ThinLTO, fallback to fat LTO.
@@ -1008,7 +1010,7 @@ impl Session {
                 return config::Lto::Thin;
             }
         }
-
+        // 后端不支持 ThinLTO 时的默认路径
         if !self.thin_lto_supported {
             return config::Lto::No;
         }
@@ -1021,6 +1023,7 @@ impl Session {
 
         // If processing command line options determined that we're incompatible
         // with ThinLTO (e.g., `-C lto --emit llvm-ir`) then return that option.
+        // 命令行已判定禁用本地 ThinLTO
         if self.opts.cli_forced_local_thinlto_off {
             return config::Lto::No;
         }
@@ -1037,6 +1040,7 @@ impl Session {
 
         // If there's only one codegen unit and LTO isn't enabled then there's
         // no need for ThinLTO so just return false.
+        // 没显示指定 -C lto
         if self.codegen_units().as_usize() == 1 {
             return config::Lto::No;
         }
@@ -1044,8 +1048,8 @@ impl Session {
         // Now we're in "defaults" territory. By default we enable ThinLTO for
         // optimized compiles (anything greater than O0).
         match self.opts.optimize {
-            config::OptLevel::No => config::Lto::No,
-            _ => config::Lto::ThinLocal,
+            config::OptLevel::No => config::Lto::No, // opt-level=0
+            _ => config::Lto::ThinLocal, // 优化构建默认启用ThinLocal
         }
     }
 

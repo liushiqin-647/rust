@@ -898,6 +898,7 @@ pub(crate) fn optimize(
         // The bitcode obtained during the `codegen` phase is no longer suitable for performing LTO.
         // It may have undergone LTO due to ThinLocal, so we need to obtain the embedded bitcode at
         // this point.
+        // 只有需要 embed bitcode 或显式要 summary 时才收集 buffer
         let (mut thin_lto_buffer, mut thin_lto_summary_buffer) = if (module.kind
             == ModuleKind::Regular
             && config.emit_obj == EmitObj::ObjectCode(BitcodeSection::Full))
@@ -908,7 +909,7 @@ pub(crate) fn optimize(
             (None, None)
         };
         unsafe {
-            llvm_optimize(
+            llvm_optimize( // thin_lto_buffer 中保存了带 summary 的 bitecode
                 cgcx,
                 prof,
                 dcx,
