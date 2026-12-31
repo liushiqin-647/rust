@@ -778,7 +778,9 @@ pub enum FatLtoInput<B: WriteBackendMethods> {
 }
 
 pub enum ThinLtoInput<B: WriteBackendMethods> {
+    // 本次编译重新生成的 CGU（变了或新增）
     Red { name: String, buffer: SerializedModule<B::ModuleBuffer> },
+    // 上次编译的产物仍然有效、本次没变的 CGU
     Green { wp: WorkProduct, bitcode_path: PathBuf },
 }
 
@@ -850,7 +852,9 @@ fn execute_optimize_work_item<B: WriteBackendMethods>(
             WorkItemResult::Finished(module)
         }
         ComputedLtoType::Thin => {
+            // 生成带 summary 的 bitcode
             let thin_buffer = B::serialize_module(module.module_llvm, true);
+            // 可选：写入增量编译缓存目录
             if let Some(path) = bitcode {
                 fs::write(&path, thin_buffer.data()).unwrap_or_else(|e| {
                     panic!("Error writing pre-lto-bitcode file `{}`: {}", path.display(), e);
@@ -1541,9 +1545,9 @@ fn start_executing_work<B: WriteBackendMethods>(
                         );
                     }
                 }
-            } else if codegen_state == Completed {
+            } else if codegen_state == Completed { // 主线程已发`Message::CodegenComplete`
                 if running_with_any_token(main_thread_state, running_with_own_token) == 0
-                    && work_items.is_empty()
+                    && work_items.is_empty() // 没有正在跑的工作项 && 待派发队列为空
                 {
                     // All codegen work is done.
                     break;
@@ -1614,7 +1618,7 @@ fn start_executing_work<B: WriteBackendMethods>(
             // Relinquish accidentally acquired extra tokens.
             tokens.truncate(running_with_own_token);
 
-            match coordinator_receive.recv().unwrap() {
+            match coordinator_receive.recv().unwrap() { // 从 channel 中接收消息
                 // Save the token locally and the next turn of the loop will use
                 // this to spawn a new unit of work, or it may get dropped
                 // immediately if we have no more work to spawn.
@@ -1639,7 +1643,7 @@ fn start_executing_work<B: WriteBackendMethods>(
                         }
                     }
                 }
-
+                // 主线程：把工作项按 cost 插入 work_items 队列；main_thread_state 改回 Idle
                 Message::CodegenDone { llvm_work_item, cost } => {
                     // We keep the queue sorted by estimated processing cost,
                     // so that more expensive items are processed earlier. This
@@ -1665,7 +1669,8 @@ fn start_executing_work<B: WriteBackendMethods>(
                     main_thread_state = MainThreadState::Idle;
                 }
 
-                Message::CodegenComplete => {
+                // 主线程：所有 CGU 都提交完了，不会再有新任务
+                Message::CodegenComplete => { 
                     if codegen_state != Aborted {
                         codegen_state = Completed;
                     }
@@ -1684,12 +1689,14 @@ fn start_executing_work<B: WriteBackendMethods>(
                     codegen_state = Aborted;
                 }
 
+                // 后端 worker 线程：某个工作项执行完毕，返回结果
                 Message::WorkItem { result } => {
                     // If a thread exits successfully then we drop a token associated
                     // with that worker and update our `running_with_own_token` count.
                     // We may later re-acquire a token to continue running more work.
                     // We may also not actually drop a token here if the worker was
                     // running with an "ephemeral token".
+                    // 每收到一个WorkItem，就表示有一个 worker 线程完成了一个工作项，因此需要把“正在运行的工作项数”减 1
                     if main_thread_state == MainThreadState::Lending {
                         main_thread_state = MainThreadState::Idle;
                     } else {
@@ -1706,7 +1713,7 @@ fn start_executing_work<B: WriteBackendMethods>(
                         }
                         Ok(WorkItemResult::NeedsThinLto(name, thin_buffer)) => {
                             assert!(needs_fat_lto.is_empty());
-                            needs_thin_lto.push(ThinLtoInput::Red {
+                            needs_thin_lto.push(ThinLtoInput::Red { // 收集 Red 模块
                                 name,
                                 buffer: SerializedModule::Local(thin_buffer),
                             });
@@ -1732,6 +1739,7 @@ fn start_executing_work<B: WriteBackendMethods>(
             }
         }
 
+        // 主线程已发 Message::CodegenComplet && 没有正在跑的工作项 && 待派发队列为空
         // Drop to print timings
         drop(llvm_start_time);
 
@@ -1765,7 +1773,7 @@ fn start_executing_work<B: WriteBackendMethods>(
                 needs_thin_lto.push(ThinLtoInput::Green { wp, bitcode_path })
             }
 
-            if cgcx.lto == Lto::ThinLocal {
+            if cgcx.lto == Lto::ThinLocal { // 只优化 本 crate 内部 的多个 CGU
                 compiled_modules.extend(do_thin_lto::<B>(
                     &cgcx,
                     &prof,
@@ -2216,7 +2224,7 @@ impl<B: WriteBackendMethods> OngoingCodegen<B> {
     pub(crate) fn codegen_finished(&self, tcx: TyCtxt<'_>) {
         self.wait_for_signal_to_codegen_item();
         self.check_for_errors(tcx.sess);
-        drop(self.coordinator.sender.send(Message::CodegenComplete::<B>));
+        drop(self.coordinator.sender.send(Message::CodegenComplete::<B>)); // 主线程给协调线程发“所有 CGU 已提交完”的消息
     }
 
     pub(crate) fn check_for_errors(&self, sess: &Session) {
